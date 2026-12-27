@@ -1,5 +1,11 @@
 # 日高オーダー 変更履歴
 
+## PR #1 マージ記録 — 2026-11-14
+- PR #1「Add standalone regression-test workflow」を2026-11-14にマージした（head: chore/ci-tests-only-20261025、`eb813f1a3e272ddb38b4d3cac01022fb0f802045`、マージ実施: haraken59-bot）。
+- 内容はテスト専用GitHub Actionsワークフロー（`.github/workflows/app-tests.yml`）の追加のみで、公開デプロイ・DB変更はない。
+- 本節は2026-12-08の照合で未記録だったことが判明したための事後追記である。公開版の内容には影響しない。
+- 旧ブランチ chore/ci-tests-only-20261025 の扱いについては、2026年12月8日にユーザーが「削除せず保持する」方針を承認した。ブランチの削除・変更・再作成は行わない。
+
 ## v1.22.0 公開 — 2026-11-23
 - 2026-11-23にv1.22.0を公開した。公開コミット `1903be428c9ce55ca9bb4d832db87982c677e0b9`、公開URL https://haraken59-bot.github.io/hidaka-order/?version=1.22.0
 - 商品選択プルダウン4箇所（飲み物・手動追加・差し替え・履歴編集の商品追加）をカテゴリ別表示に統一。
