@@ -15,7 +15,7 @@ function emailOtpError(error){
   const FULL_BACKUP_SCHEMA_VERSION = 6;
   const MIN_SUPPORTED_BACKUP_SCHEMA_VERSION = 1;
   const DATA_SCHEMA_VERSION = 6;
-  const APP_VERSION = '1.22.0';
+  const APP_VERSION = '1.23.0';
   const BEFORE_CLOUD_RESTORE_KEY = 'hidaka-order-before-cloud-restore-v1';
   const DEFAULT_MENU_VERSION = 'hidaka-menu-2026-09-04-v1';
   const MENU_DATA_UPDATED_AT = '2026-09-04';
@@ -596,6 +596,12 @@ function emailOtpError(error){
     $('#resetData').addEventListener('click', resetData);
     $('#registerInitialMenu').addEventListener('click', registerInitialMenu);
     $('#pendingOrderForm').addEventListener('submit', event => { event.preventDefault(); void recordCurrentOrder(); });
+    $('#nextBottleDialog').addEventListener('cancel', event => {
+      if (nextBottleBusy) { event.preventDefault(); return; }
+      nextBottleHeldPresented = true;
+      nextBottlePresenting = false;
+    });
+    $('#nextBottleDialog').addEventListener('close', () => { nextBottlePresenting = false; });
     $('#inspectPendingOrder').addEventListener('click', inspectPendingOrder);
     $('#discardPendingOrder').addEventListener('click', discardPendingOrder);
     renderHistorySummary();
@@ -1293,6 +1299,17 @@ function emailOtpError(error){
     if (remainingUpdates.length) {
       const remainingResult = await saveRecordedOrderShochuRemaining(remainingUpdates);
       if (remainingResult.refreshed) renderShochuKeepStatus(remainingResult.refreshed);
+      if (remainingResult.finishedZero?.length) {
+        const queueSaved = enqueueNextBottles(remainingResult.finishedZero, remainingResult.refreshed);
+        nextBottleDeferred = queueSaved;
+        nextBottleLastStatus = remainingResult.refreshed;
+        if (!queueSaved) {
+          recordOutcome = {
+            state: 'error',
+            message: `${recordOutcome.message} 次ボトル案内を端末に保存できませんでした。次ボトルの登録は行っていません。保存済みの注文・旧ボトル・履歴は変更していません。`
+          };
+        }
+      }
       if (remainingResult.failures.length) {
         recordOutcome = {
           state: 'error',
@@ -1460,7 +1477,9 @@ function emailOtpError(error){
     const dialog = $('#feedbackDialog');
     const returnToHistory = dialog.dataset.returnToHistory === 'true';
     if (dialog.open) dialog.close();
-    if (returnToHistory) openHistoryDialog();
+    if (returnToHistory) { openHistoryDialog(); return; }
+    nextBottleDeferred = false;
+    void presentNextBottleQueue(nextBottleLastStatus, { force: true });
   }
 
   async function saveFeedback(event) {
@@ -2307,19 +2326,452 @@ function emailOtpError(error){
 
   async function saveRecordedOrderShochuRemaining(updates) {
     const failures = [];
+    const finishedZero = [];
     let refreshed = null;
     const updateRemaining = window.HidakaSupabase?.updateShochuKeepRemaining;
     if (typeof updateRemaining !== 'function') {
-      return { refreshed, failures: updates.map(update => ({ ...update, error: new Error('焼酎残量の保存機能を利用できません。') })) };
+      return { refreshed, finishedZero, failures: updates.map(update => ({ ...update, error: new Error('焼酎残量の保存機能を利用できません。') })) };
     }
     for (const update of updates) {
       try {
         refreshed = await updateRemaining(update.bottleId, update.remaining);
+        if (update.remaining === 0) finishedZero.push({ bottleId: update.bottleId, brand: update.brand });
       } catch (error) {
         failures.push({ ...update, error });
       }
     }
-    return { refreshed, failures };
+    return { refreshed, finishedZero, failures };
+  }
+
+  // HD-A: 次ボトル登録キュー。注文保存・残量0%更新の成功後にだけ投入し、
+  // 登録の成否で注文履歴・旧ボトル・残量履歴を巻き戻さない。中断分は
+  // 端末に保持して再提示するが、自動登録はしない。
+  const NEXT_BOTTLE_QUEUE_KEY = 'hidaka-next-bottle-queue-v1';
+  let nextBottlePresenting = false;
+  let nextBottleBusy = false;
+  let nextBottleDeferred = false;
+  let nextBottleHeldPresented = false;
+  let nextBottleLastStatus = null;
+
+  function nextBottleUuid() {
+    if (crypto?.randomUUID) return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
+  function loadNextBottleQueue() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(NEXT_BOTTLE_QUEUE_KEY));
+      if (!Array.isArray(raw)) return [];
+      return raw.filter(item => item && typeof item.oldBottleId === 'string' && item.oldBottleId
+        && typeof item.oldBrand === 'string' && item.oldBrand
+        && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(item.legacyId || '')))
+        .map(item => ({
+          oldBottleId: item.oldBottleId,
+          oldBrand: item.oldBrand,
+          legacyId: item.legacyId,
+          createdDate: typeof item.createdDate === 'string' ? item.createdDate : todayKey(),
+          ownerId: typeof item.ownerId === 'string' ? item.ownerId : '',
+          storeId: typeof item.storeId === 'string' ? item.storeId : '',
+          // HD-A v03: insert開始前に保存した処理中状態は、通信断・画面終了・
+          // 再起動後も確認専用（unknown）として維持し、再送信へ戻さない。
+          state: item.state === 'unknown' || item.state === 'inflight' ? 'unknown' : 'pending',
+          pendingBrand: typeof item.pendingBrand === 'string' ? item.pendingBrand : '',
+          duplicateSignature: typeof item.duplicateSignature === 'string' ? item.duplicateSignature : null
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  // HD-A v02: 保存失敗を検知して呼び出し側へ返す。失敗した状態では
+  // 登録処理を進めない。注文・旧ボトル・履歴には触れない。
+  function saveNextBottleQueue(queue) {
+    try {
+      if (queue.length) {
+        const serialized = JSON.stringify(queue);
+        localStorage.setItem(NEXT_BOTTLE_QUEUE_KEY, serialized);
+        return localStorage.getItem(NEXT_BOTTLE_QUEUE_KEY) === serialized;
+      }
+      localStorage.removeItem(NEXT_BOTTLE_QUEUE_KEY);
+      return localStorage.getItem(NEXT_BOTTLE_QUEUE_KEY) === null;
+    } catch {
+      return false;
+    }
+  }
+
+  function enqueueNextBottles(finishedZero, status = null) {
+    if (!Array.isArray(finishedZero) || !finishedZero.length) return true;
+    const queue = loadNextBottleQueue();
+    let added = 0;
+    for (const finished of finishedZero) {
+      if (!finished?.bottleId || queue.some(item => item.oldBottleId === finished.bottleId)) continue;
+      queue.push({
+        oldBottleId: finished.bottleId,
+        oldBrand: String(finished.brand || '焼酎'),
+        legacyId: nextBottleUuid(),
+        ownerId: typeof status?.userId === 'string' ? status.userId : '',
+        storeId: typeof status?.storeId === 'string' ? status.storeId : '',
+        createdDate: todayKey(),
+        state: 'pending',
+        pendingBrand: '',
+        duplicateSignature: null
+      });
+      added += 1;
+    }
+    if (!added) return true;
+    const saved = saveNextBottleQueue(queue);
+    if (saved) nextBottleHeldPresented = false;
+    return saved;
+  }
+
+  function updateNextBottleQueueItem(legacyId, patch) {
+    const queue = loadNextBottleQueue();
+    const item = queue.find(entry => entry.legacyId === legacyId);
+    if (!item) return null;
+    Object.assign(item, patch);
+    return saveNextBottleQueue(queue) ? item : null;
+  }
+
+  function removeNextBottleQueueItem(legacyId) {
+    return saveNextBottleQueue(loadNextBottleQueue().filter(item => item.legacyId !== legacyId));
+  }
+
+  function showNextBottleSaveFailure(note = '') {
+    setNextBottleBusy(false);
+    nextBottleHeldPresented = true;
+    setNextBottleView({
+      message: `${note ? `${note}\n` : ''}次ボトル案内を端末に保存できませんでした。登録処理は進めていません。保存済みの注文・旧ボトル・履歴は変更していません。端末の空き容量などを確認してから、もう一度お試しください。`,
+      actions: [
+        { label: '閉じる', className: 'primary-button', handler: () => closeNextBottleDialog() }
+      ]
+    });
+  }
+
+  function nextBottleIdentityState(item, status) {
+    if (!item?.ownerId || !item?.storeId) return 'missing';
+    if (!status?.userId || !status?.storeId) return 'unverified';
+    return item.ownerId === status.userId && item.storeId === status.storeId ? 'ok' : 'mismatch';
+  }
+
+  function showNextBottleIdentityStop(item, state) {
+    nextBottleHeldPresented = true;
+    const reason = state === 'missing'
+      ? 'この案内には所有者・店舗の識別情報がないため、登録を停止しました。'
+      : state === 'mismatch'
+        ? 'この案内の所有者・店舗が現在のログインと異なるため、登録を停止しました。'
+        : '現在の所有者・店舗を確認できないため、登録を停止しました。';
+    setNextBottleView({
+      message: `${reason}注文・旧ボトル・履歴は変更していません。`,
+      actions: [
+        { label: '後で確認する', handler: () => { nextBottleHeldPresented = true; closeNextBottleDialog(); } },
+        { label: '登録せず終了', handler: () => finishNextBottleItem(item) }
+      ]
+    });
+  }
+
+  function setNextBottleView({ message, actions = [], showBrand = false, brandValue = '', duplicates = null }) {
+    const dialog = $('#nextBottleDialog');
+    if (!dialog) return;
+    $('#nextBottleMessage').textContent = message;
+    const duplicateList = $('#nextBottleDuplicateList');
+    if (duplicates?.length) {
+      duplicateList.hidden = false;
+      duplicateList.replaceChildren(
+        Object.assign(document.createElement('strong'), { textContent: '同じ銘柄のキープが残っています' }),
+        ...duplicates.map(bottle => {
+          const row = document.createElement('span');
+          row.textContent = `${bottle.brand}・残量 約${bottle.remaining}%・開始 ${formatShochuDate(bottle.keptAt)}`;
+          return row;
+        })
+      );
+    } else {
+      duplicateList.hidden = true;
+      duplicateList.replaceChildren();
+    }
+    const brandField = $('#nextBottleBrandField');
+    brandField.hidden = !showBrand;
+    if (showBrand) $('#nextBottleBrand').value = brandValue;
+    const container = $('#nextBottleActions');
+    container.replaceChildren(...actions.map(action => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = action.className || 'secondary-button';
+      button.textContent = action.label;
+      button.disabled = nextBottleBusy;
+      button.addEventListener('click', () => { void action.handler(); });
+      return button;
+    }));
+    if (!dialog.open) dialog.showModal();
+    if (showBrand) $('#nextBottleBrand').focus();
+  }
+
+  function setNextBottleBusy(busy) {
+    nextBottleBusy = busy;
+    $$('#nextBottleActions button').forEach(button => { button.disabled = busy; });
+    const brandInput = $('#nextBottleBrand');
+    if (brandInput) brandInput.disabled = busy;
+  }
+
+  function closeNextBottleDialog() {
+    const dialog = $('#nextBottleDialog');
+    if (dialog?.open) dialog.close();
+    nextBottlePresenting = false;
+  }
+
+  function showNextBottleChoice(item, note = '') {
+    setNextBottleView({
+      message: `${note ? `${note}\n` : ''}「${item.oldBrand}」が飲み切りになりました。次のボトルを登録しますか？注文は保存済みです。`,
+      actions: [
+        { label: `同じ銘柄「${item.oldBrand}」を登録`, className: 'primary-button', handler: () => startNextBottleRegister(item, item.oldBrand) },
+        { label: '別の銘柄を登録', handler: () => showNextBottleBrandInput(item) },
+        { label: '登録せず終了', handler: () => finishNextBottleItem(item) },
+        { label: '後で決める', handler: () => { nextBottleHeldPresented = true; closeNextBottleDialog(); } }
+      ]
+    });
+  }
+
+  function showNextBottleBrandInput(item, note = '') {
+    setNextBottleView({
+      message: note || '新しい銘柄名を入力してください。',
+      showBrand: true,
+      brandValue: item.pendingBrand && item.pendingBrand !== item.oldBrand ? item.pendingBrand : '',
+      actions: [
+        {
+          label: 'この銘柄で登録', className: 'primary-button',
+          handler: () => {
+            const brand = $('#nextBottleBrand').value.normalize('NFKC').trim().replace(/\s+/g, ' ');
+            if (!brand) { showNextBottleBrandInput(item, '銘柄を入力してください。空欄では登録できません。'); return; }
+            void startNextBottleRegister(item, brand);
+          }
+        },
+        { label: '戻る', handler: () => showNextBottleChoice(item) }
+      ]
+    });
+  }
+
+  function showNextBottleDuplicate(item, brand, candidates, signature) {
+    setNextBottleView({
+      message: `「${brand}」は既にキープ中です。別のボトルとして追加登録しますか？`,
+      duplicates: candidates,
+      actions: [
+        {
+          label: '追加で登録する', className: 'primary-button',
+          handler: () => {
+            const updated = updateNextBottleQueueItem(item.legacyId, { pendingBrand: brand, duplicateSignature: signature });
+            if (!updated) { showNextBottleSaveFailure(); return; }
+            void doCreateNextBottle(updated, brand, signature);
+          }
+        },
+        { label: 'キャンセル（登録しない）', handler: () => showNextBottleChoice(item) }
+      ]
+    });
+  }
+
+  function showNextBottleUnknown(item) {
+    const brand = item.pendingBrand || item.oldBrand;
+    setNextBottleView({
+      message: `「${brand}」の登録結果を確認できませんでした。注文は保存済みです。再送信はせず、登録済みかどうかを確認してください。確認で見つからなくても未登録とは確定せず、保留を続けます。`,
+      actions: [
+        { label: '登録済みか確認する', className: 'primary-button', handler: () => doConfirmNextBottle(item, brand) },
+        { label: '後で確認する', handler: () => { nextBottleHeldPresented = true; closeNextBottleDialog(); } }
+      ]
+    });
+  }
+
+  function showNextBottleError(item, brand, error) {
+    setNextBottleView({
+      message: `次ボトルを登録できませんでした。注文は保存済みで、旧ボトル・履歴は変更していません。${friendlyCloudError(error)}`,
+      actions: [
+        { label: 'もう一度試す', className: 'primary-button', handler: () => startNextBottleRegister(item, brand) },
+        { label: '後で試す', handler: () => { nextBottleHeldPresented = true; closeNextBottleDialog(); } },
+        { label: '登録せず終了', handler: () => finishNextBottleItem(item) }
+      ]
+    });
+  }
+
+  async function startNextBottleRegister(item, brand) {
+    if (nextBottleBusy) return;
+    if (item.state === 'unknown') { showNextBottleUnknown(item); return; }
+    const name = String(brand || '').normalize('NFKC').trim().replace(/\s+/g, ' ');
+    if (!name) { showNextBottleBrandInput(item, '銘柄を入力してください。空欄では登録できません。'); return; }
+    const updated = updateNextBottleQueueItem(item.legacyId, { pendingBrand: name, duplicateSignature: null });
+    if (!updated) { showNextBottleSaveFailure(); return; }
+    item = updated;
+    setNextBottleBusy(true);
+    try {
+      if (!window.HidakaSupabase?.previewNextShochuBottle) throw new Error('次ボトル登録機能を利用できません。');
+      const preview = await window.HidakaSupabase.previewNextShochuBottle(name);
+      nextBottleLastStatus = preview.status;
+      setNextBottleBusy(false);
+      const identity = nextBottleIdentityState(item, preview.status);
+      if (identity !== 'ok') { showNextBottleIdentityStop(item, identity); return; }
+      if (preview.candidates.length) {
+        showNextBottleDuplicate(item, name, preview.candidates, preview.signature);
+        return;
+      }
+      await doCreateNextBottle(item, name, preview.signature);
+    } catch (error) {
+      setNextBottleBusy(false);
+      showNextBottleError(item, name, error);
+    }
+  }
+
+  async function doConfirmNextBottle(item, brand) {
+    if (nextBottleBusy) return;
+    const identity = nextBottleIdentityState(item, nextBottleLastStatus);
+    if (identity === 'missing' || identity === 'mismatch') { showNextBottleIdentityStop(item, identity); return; }
+    setNextBottleBusy(true);
+    setNextBottleView({ message: `「${brand}」が登録済みか確認しています…（登録は行いません）`, actions: [] });
+    try {
+      if (!window.HidakaSupabase?.confirmNextShochuBottleRegistration) throw new Error('登録済み確認機能を利用できません。');
+      const result = await window.HidakaSupabase.confirmNextShochuBottleRegistration(brand, item.legacyId, item.ownerId, item.storeId);
+      setNextBottleBusy(false);
+      if (result.state === 'registered') {
+        nextBottleLastStatus = result.refreshed;
+        renderShochuKeepStatus(result.refreshed);
+        if (!removeNextBottleQueueItem(item.legacyId)) {
+          showNextBottleSaveFailure(`「${brand}」は登録済みであることを確認しました。`);
+          return;
+        }
+        const remaining = loadNextBottleQueue();
+        if (remaining.length) await showHeadNextBottle(result.refreshed, `「${brand}」は登録済みでした。`);
+        else setNextBottleView({
+          message: `「${brand}」は登録済みであることを確認しました。追加の登録は行っていません。`,
+          actions: [{ label: '閉じる', className: 'primary-button', handler: () => closeNextBottleDialog() }]
+        });
+        return;
+      }
+      if (result.state === 'unconfirmed' || result.state === 'not_registered') {
+        // HD-A v03: 読み取り結果0件だけでは未登録を確定しない。insertが
+        // 遅れて成立する可能性を否定できないため、自動・手動の再送信へ
+        // 移行せず、確認専用の保留を続ける。
+        const held = updateNextBottleQueueItem(item.legacyId, { state: 'unknown', pendingBrand: brand });
+        if (!held) { showNextBottleSaveFailure(`「${brand}」の登録は確認できませんでした。再送信は行っていません。`); return; }
+        showNextBottleUnknown(held);
+        return;
+      }
+      showNextBottleUnknown(item);
+    } catch (error) {
+      setNextBottleBusy(false);
+      if (error?.code === 'owner_store_missing' || error?.code === 'owner_store_mismatch') {
+        showNextBottleIdentityStop(item, error.code === 'owner_store_missing' ? 'missing' : 'mismatch');
+        return;
+      }
+      // 確定できない場合は再送信せず unknown のまま保留する。
+      showNextBottleUnknown(item);
+    }
+  }
+
+  async function doCreateNextBottle(item, brand, signature) {
+    if (nextBottleBusy) return;
+    if (item.state === 'unknown') { showNextBottleUnknown(item); return; }
+    const identity = nextBottleIdentityState(item, nextBottleLastStatus);
+    if (identity === 'missing' || identity === 'mismatch') { showNextBottleIdentityStop(item, identity); return; }
+    // HD-A v03: insert開始前に処理中状態を端末へ確実に保存する。保存に
+    // 失敗したら登録へ進まない。保存後に通信断・画面終了・再起動しても
+    // unknownとして読み戻され、確認専用状態を維持する。
+    const inflight = updateNextBottleQueueItem(item.legacyId, { state: 'inflight', pendingBrand: brand, duplicateSignature: signature });
+    if (!inflight) { showNextBottleSaveFailure(); return; }
+    item = inflight;
+    setNextBottleBusy(true);
+    setNextBottleView({ message: `「${brand}」を登録しています…`, actions: [] });
+    try {
+      if (!window.HidakaSupabase?.createNextShochuBottle) throw new Error('次ボトル登録機能を利用できません。');
+      const result = await window.HidakaSupabase.createNextShochuBottle(brand, item.legacyId, signature, item.ownerId, item.storeId);
+      nextBottleLastStatus = result.refreshed;
+      renderShochuKeepStatus(result.refreshed);
+      const queueRemoved = removeNextBottleQueueItem(item.legacyId);
+      setNextBottleBusy(false);
+      if (!queueRemoved) {
+        showNextBottleSaveFailure(`「${brand}」を次のボトルとして登録しました。`);
+        return;
+      }
+      const remaining = loadNextBottleQueue();
+      if (remaining.length) {
+        await showHeadNextBottle(result.refreshed, `「${brand}」を登録しました。`);
+      } else {
+        setNextBottleView({
+          message: `「${brand}」を次のボトルとして登録しました（残量100%）。`,
+          actions: [{ label: '閉じる', className: 'primary-button', handler: () => closeNextBottleDialog() }]
+        });
+      }
+    } catch (error) {
+      setNextBottleBusy(false);
+      if (error?.code === 'owner_store_missing' || error?.code === 'owner_store_mismatch') {
+        showNextBottleIdentityStop(item, error.code === 'owner_store_missing' ? 'missing' : 'mismatch');
+        return;
+      }
+      if (error?.code === 'duplicate_changed') {
+        // insert未送信が確定している場合のみ pending へ戻す。
+        const updated = updateNextBottleQueueItem(item.legacyId, { state: 'pending', pendingBrand: brand, duplicateSignature: null });
+        if (!updated) { showNextBottleSaveFailure(); return; }
+        showNextBottleDuplicate(updated, brand, error.candidates || [], error.signature);
+        return;
+      }
+      if (error?.insertNotAttempted) {
+        // insert開始前の失敗が確定している場合のみ、再試行可能な状態へ戻す。
+        const updated = updateNextBottleQueueItem(item.legacyId, { state: 'pending', pendingBrand: brand, duplicateSignature: null });
+        if (!updated) { showNextBottleSaveFailure(); return; }
+        showNextBottleError(updated, brand, error);
+        return;
+      }
+      // 結果不明・判定不能な失敗はすべて確認専用の保留とし、再送信しない。
+      const updated = updateNextBottleQueueItem(item.legacyId, { state: 'unknown', pendingBrand: brand });
+      if (!updated) {
+        showNextBottleSaveFailure(`「${brand}」の登録結果を確認できませんでした。再送信は行っていません。`);
+        return;
+      }
+      showNextBottleUnknown(updated);
+    }
+  }
+
+  async function finishNextBottleItem(item) {
+    if (nextBottleBusy) return;
+    if (!removeNextBottleQueueItem(item.legacyId)) { showNextBottleSaveFailure(); return; }
+    if (loadNextBottleQueue().length) await showHeadNextBottle(nextBottleLastStatus);
+    else closeNextBottleDialog();
+  }
+
+  async function showHeadNextBottle(statusHint = null, note = '') {
+    const item = loadNextBottleQueue()[0];
+    if (!item) { closeNextBottleDialog(); return; }
+    let status = statusHint;
+    if (!status && window.HidakaSupabase?.readShochuKeepStatus) {
+      try { status = await window.HidakaSupabase.readShochuKeepStatus(); } catch { status = null; }
+    }
+    if (status) nextBottleLastStatus = status;
+    const identity = nextBottleIdentityState(item, status);
+    if (identity !== 'ok') { showNextBottleIdentityStop(item, identity); return; }
+    // 矛盾確認: 旧ボトルが残量ありで戻っている場合は古いキューを破棄する。
+    const revived = status?.bottles?.find(bottle => bottle.id === item.oldBottleId && Number(bottle.remaining) > 0);
+    if (revived && item.state !== 'unknown') {
+      if (!removeNextBottleQueueItem(item.legacyId)) { showNextBottleSaveFailure(); return; }
+      const remaining = loadNextBottleQueue();
+      setNextBottleView({
+        message: `「${item.oldBrand}」は現在キープ中（残量 約${revived.remaining}%）のため、古い次ボトル登録の案内を破棄しました。登録は行っていません。`,
+        actions: [remaining.length
+          ? { label: '次へ', className: 'primary-button', handler: () => showHeadNextBottle(status) }
+          : { label: '閉じる', className: 'primary-button', handler: () => closeNextBottleDialog() }]
+      });
+      return;
+    }
+    if (item.state === 'unknown') { showNextBottleUnknown(item); return; }
+    showNextBottleChoice(item, note);
+  }
+
+  async function presentNextBottleQueue(statusHint = null, { force = false } = {}) {
+    if (nextBottlePresenting || nextBottleBusy || nextBottleDeferred) return;
+    if (!force && nextBottleHeldPresented) return;
+    if (!loadNextBottleQueue().length) return;
+    if ($('#feedbackDialog')?.open || $('#pendingOrderDialog')?.open || $('#nextBottleDialog')?.open) return;
+    nextBottlePresenting = true;
+    nextBottleHeldPresented = true;
+    await showHeadNextBottle(statusHint);
+    if (!$('#nextBottleDialog')?.open) nextBottlePresenting = false;
   }
 
   async function refreshShochuKeepStatus(status = window.HidakaSupabase?.getStatus?.() || {}) {
@@ -2343,6 +2795,7 @@ function emailOtpError(error){
       const result = await window.HidakaSupabase.readShochuKeepStatus();
       if (requestId !== shochuKeepRequestId) return;
       renderShochuKeepStatus(result);
+      void presentNextBottleQueue(result);
     } catch (error) {
       if (requestId !== shochuKeepRequestId) return;
       shochuKeepResult = null;

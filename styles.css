@@ -161,3 +161,10 @@ dialog { border:0; border-radius:18px; padding:0; width:min(600px,calc(100% - 24
 #historyEditForm .dialog-content { min-width:0; overflow-wrap:anywhere; }
 #historyEditForm select, #historyEditForm textarea { display:block; box-sizing:border-box; width:100%; max-width:100%; min-width:0; }
 #historyEditForm .history-edit-line label { display:flex; align-items:center; gap:6px; margin:0; }
+
+/* HD-A 次ボトル登録 */
+.next-bottle-dialog { width:min(480px,calc(100% - 24px)); }
+.next-bottle-actions { display:grid; gap:8px; margin-top:14px; }
+.next-bottle-actions button { min-height:48px; }
+.next-bottle-duplicates { display:grid; gap:6px; margin:10px 0; padding:10px 12px; border:1px solid #dca198; border-radius:9px; background:#fff7f4; font-size:13px; }
+.next-bottle-duplicates strong { color:var(--red-dark); }
