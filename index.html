@@ -422,6 +422,18 @@
       </form>
     </dialog>
 
+
+    <dialog id="nextBottleDialog" class="item-dialog next-bottle-dialog" aria-labelledby="nextBottleTitle">
+      <div>
+        <p class="eyebrow">焼酎キープ</p>
+        <h2 id="nextBottleTitle">次のボトルをどうしますか？</h2>
+      </div>
+      <p class="dialog-note" id="nextBottleMessage" aria-live="polite"></p>
+      <div id="nextBottleDuplicateList" class="next-bottle-duplicates" hidden></div>
+      <label id="nextBottleBrandField" hidden>新しい銘柄<input id="nextBottleBrand" type="text" maxlength="80" autocomplete="off" placeholder="銘柄名を入力" /></label>
+      <div class="next-bottle-actions" id="nextBottleActions"></div>
+    </dialog>
+
     <script src="supabase-connection.js"></script>
     <script src="app.js"></script>
   </body>

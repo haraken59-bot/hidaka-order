@@ -177,7 +177,11 @@
         ...(options.headers || {})
       }
     });
-    if (!response.ok) throw await responseError(response, `クラウドデータを処理できません（HTTP ${response.status}）。`);
+    if (!response.ok) {
+      const error = await responseError(response, `クラウドデータを処理できません（HTTP ${response.status}）。`);
+      error.status = response.status;
+      throw error;
+    }
     return response;
   }
 
@@ -296,7 +300,7 @@
       throw new Error('焼酎キープ帖の参照結果が更新中です。もう一度お試しください。');
     }
     bottles.sort((left, right) => right.keptAt.localeCompare(left.keptAt) || left.brand.localeCompare(right.brand, 'ja'));
-    return { storeId: config.supabaseStoreId, storeName: String(stores[0].name).trim(), bottles };
+    return { userId: user.id, storeId: config.supabaseStoreId, storeName: String(stores[0].name).trim(), bottles };
   }
 
   function normalizeHarakenNaviContext(raw, expectedStoreId) {
@@ -452,6 +456,216 @@
       throw new Error('飲み切り後の状態を確認できませんでした。もう一度情報を確認してください。');
     }
     return refreshed;
+  }
+
+
+  function normalizeBrandName(value) {
+    return String(value ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ');
+  }
+
+  // Ver.35.3準拠: 同一店舗（この経路では店舗固定）・同一銘柄・残量ありのみ重複候補。
+  function nextBottleDuplicateCandidates(bottles, brand) {
+    const name = normalizeBrandName(brand);
+    if (!name || !Array.isArray(bottles)) return [];
+    return bottles.filter(bottle => bottle
+      && normalizeBrandName(bottle.brand) === name
+      && Number(bottle.remaining) > 0);
+  }
+
+  function nextBottleCandidateSignature(candidates, brand) {
+    const rows = (candidates || []).map(bottle => `${bottle.id}:${Number(bottle.remaining)}`).sort();
+    return [normalizeBrandName(brand), ...rows].join('\u0000');
+  }
+
+  async function previewNextShochuBottle(brand) {
+    const name = normalizeBrandName(brand);
+    if (!name) throw new Error('銘柄を入力してください。');
+    const status = await readShochuKeepStatus();
+    const candidates = nextBottleDuplicateCandidates(status.bottles, name);
+    return { brand: name, candidates, signature: nextBottleCandidateSignature(candidates, name), status };
+  }
+
+  // HD-A: DB変更なしの直接insert。legacy_idはキュー項目ごとに固定し、
+  // 再試行時は必ず既存行を先に検索して二重登録を防ぐ。結果不明時は
+  // error.resultUnknown=true を付け、呼び出し側は安易に再送信しない。
+  const nextBottleInFlight = new Map();
+  function createNextShochuBottle(brand, legacyId, expectedSignature = null, expectedOwnerId = '', expectedStoreId = '') {
+    const key = String(legacyId || '');
+    if (nextBottleInFlight.has(key)) return nextBottleInFlight.get(key);
+    const promise = createNextShochuBottleOnce(brand, legacyId, expectedSignature, expectedOwnerId, expectedStoreId)
+      .finally(() => { nextBottleInFlight.delete(key); });
+    nextBottleInFlight.set(key, promise);
+    return promise;
+  }
+
+  function nextBottleUnknownError(message, cause) {
+    const error = new Error(message);
+    error.resultUnknown = true;
+    if (cause) error.cause = cause;
+    return error;
+  }
+
+  // HD-A v02: 登録済み確認は読み取り専用経路に分離する。この経路からは
+  // insertへ進まない。確認できない場合は結果不明として保留し、未登録とは
+  // 判断しない（HTTPエラーも同様）。
+  async function lookupNextBottleRegistration(name, legacyId, config, session, user) {
+    const existingQuery = new URLSearchParams({
+      select: 'id,user_id,store_id,brand,volume_ml,current_remaining,kept_at,status,legacy_id',
+      legacy_id: `eq.${legacyId}`,
+      user_id: `eq.${user.id}`,
+      store_id: `eq.${config.supabaseStoreId}`,
+      limit: '2'
+    });
+    let existingRows;
+    try {
+      const existingResponse = await authenticatedFetch(`/rest/v1/bottles?${existingQuery}`, session, { method: 'GET' });
+      existingRows = await existingResponse.json();
+    } catch (error) {
+      throw nextBottleUnknownError('登録済みかどうかを確認できませんでした。再送信せず保留してください。', error);
+    }
+    assertActiveSession(session);
+    if (!Array.isArray(existingRows) || existingRows.length > 1) {
+      throw nextBottleUnknownError('登録済みボトルの確認結果が不正です。再送信せず保留してください。');
+    }
+    if (existingRows.length === 0) return { state: 'not_registered', legacyId, brand: name };
+    const row = existingRows[0];
+    if (!validUuid(row.id) || row.legacy_id !== legacyId || row.user_id !== user.id
+      || row.store_id !== config.supabaseStoreId
+      || normalizeBrandName(row.brand) !== name || row.status !== 'active'
+      || Number(row.current_remaining) !== 100) {
+      throw nextBottleUnknownError('同じ登録識別子のボトルが想定と異なります。追加登録は行わず保留してください。');
+    }
+    let refreshed;
+    try {
+      refreshed = await readShochuKeepStatus();
+    } catch (error) {
+      throw nextBottleUnknownError('登録済みボトルを一覧で確認できませんでした。再送信せず保留してください。', error);
+    }
+    if (refreshed.userId !== user.id || refreshed.storeId !== config.supabaseStoreId
+      || !refreshed.bottles.some(bottle => bottle.id === row.id)) {
+      throw nextBottleUnknownError('登録済みボトルを一覧で確認できませんでした。再送信せず保留してください。');
+    }
+    return { state: 'registered', alreadyExists: true, bottleId: row.id, legacyId, brand: name, refreshed };
+  }
+
+  async function nextBottleContext(expectedOwnerId, expectedStoreId) {
+    const config = requireConfig();
+    if (!expectedOwnerId || !expectedStoreId) {
+      const error = new Error('次ボトル案内の所有者・店舗を確認できないため、登録を停止しました。');
+      error.code = 'owner_store_missing';
+      throw error;
+    }
+    if (expectedStoreId !== config.supabaseStoreId) {
+      const error = new Error('次ボトル案内の店舗が現在の店舗と異なるため、登録を停止しました。');
+      error.code = 'owner_store_mismatch';
+      throw error;
+    }
+    const session = await getFreshSession();
+    if (!session) throw new Error('先にクラウドへログインしてください。');
+    const user = await readAuthenticatedUser(session);
+    if (!user.id || !await verifyStoreLink(session)) throw new Error('このログインでは、やきとり ひだかのデータを確認できません。');
+    if (user.id !== expectedOwnerId) {
+      const error = new Error('次ボトル案内の所有者が現在のログインと異なるため、登録を停止しました。');
+      error.code = 'owner_store_mismatch';
+      throw error;
+    }
+    assertActiveSession(session);
+    return { config, session, user };
+  }
+
+  // 読み取り専用: 登録済みかだけを返し、未登録でもinsertしない。
+  async function confirmNextShochuBottleRegistration(brand, legacyId, expectedOwnerId, expectedStoreId) {
+    const name = normalizeBrandName(brand);
+    if (!name) throw new Error('銘柄を入力してください。');
+    if (!validUuid(legacyId)) throw new Error('次ボトルの登録識別子を確認できません。');
+    const { config, session, user } = await nextBottleContext(expectedOwnerId, expectedStoreId);
+    const result = await lookupNextBottleRegistration(name, legacyId, config, session, user);
+    // HD-A v03: 読み取り結果0件だけでは未登録を確定しない。確認経路では
+    // unconfirmedとして返し、呼び出し側は再送信へ移行せず保留を続ける。
+    if (result.state === 'not_registered') return { state: 'unconfirmed', legacyId, brand: name };
+    return result;
+  }
+
+  async function createNextShochuBottleOnce(brand, legacyId, expectedSignature = null, expectedOwnerId = '', expectedStoreId = '') {
+    const name = normalizeBrandName(brand);
+    if (!name) throw new Error('銘柄を入力してください。');
+    if (!validUuid(legacyId)) throw new Error('次ボトルの登録識別子を確認できません。');
+    // HD-A v03: insert開始前の失敗は insertNotAttempted を付け、呼び出し側が
+    // 処理中状態を安全に戻せるようにする。insert開始後は付けない。
+    let config; let session; let user; let preview;
+    try {
+      ({ config, session, user } = await nextBottleContext(expectedOwnerId, expectedStoreId));
+      const existing = await lookupNextBottleRegistration(name, legacyId, config, session, user);
+      if (existing.state === 'registered') return existing;
+      // 保存直前に最新一覧で重複候補を再照合する（確認時と変われば登録しない）。
+      preview = await previewNextShochuBottle(name);
+      if (expectedSignature !== null && preview.signature !== expectedSignature) {
+        const error = new Error('重複候補が変わりました。もう一度確認してください。');
+        error.code = 'duplicate_changed';
+        error.candidates = preview.candidates;
+        error.signature = preview.signature;
+        throw error;
+      }
+      assertActiveSession(session);
+    } catch (error) {
+      if (error && typeof error === 'object') error.insertNotAttempted = true;
+      throw error;
+    }
+
+    let insertedRows;
+    try {
+      const response = await authenticatedFetch('/rest/v1/bottles', session, {
+        method: 'POST',
+        signal: AbortSignal.timeout(15000),
+        headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+        body: JSON.stringify({
+          user_id: user.id,
+          store_id: config.supabaseStoreId,
+          brand: name,
+          volume_ml: 900,
+          current_remaining: 100,
+          kept_at: todayLocalDate(),
+          status: 'active',
+          notes: '',
+          legacy_id: legacyId,
+          last_updated_at: new Date().toISOString()
+        })
+      });
+      insertedRows = await response.json();
+    } catch (error) {
+      // HD-A v02: HTTPエラー応答でも、サーバー側で登録が成立した可能性を
+      // 一律には否定できないため未登録と判断しない。結果不明として保留し、
+      // 読み取り専用の登録済み確認でのみ確定させる。再送信はしない。
+      throw nextBottleUnknownError('登録結果を確認できませんでした。安易に再送信せず、登録済みか確認してください。', error);
+    }
+    try { assertActiveSession(session); } catch (error) {
+      throw nextBottleUnknownError('登録結果を確認できませんでした。安易に再送信せず、登録済みか確認してください。', error);
+    }
+    const row = Array.isArray(insertedRows) && insertedRows.length === 1 ? insertedRows[0] : null;
+    if (!row || !validUuid(row.id) || row.legacy_id !== legacyId
+      || row.store_id !== config.supabaseStoreId
+      || (row.user_id !== undefined && row.user_id !== user.id)
+      || normalizeBrandName(row.brand) !== name
+      || Number(row.current_remaining) !== 100 || row.status !== 'active') {
+      const error = new Error('登録結果を確認できませんでした。安易に再送信せず、登録済みか確認してください。');
+      error.resultUnknown = true;
+      throw error;
+    }
+    let refreshed;
+    try {
+      refreshed = await readShochuKeepStatus();
+    } catch (error) {
+      const unknown = new Error('登録後の確認ができませんでした。安易に再送信せず、登録済みか確認してください。');
+      unknown.resultUnknown = true;
+      unknown.cause = error;
+      throw unknown;
+    }
+    if (!refreshed.bottles.some(bottle => bottle.id === row.id && bottle.remaining === 100)) {
+      const error = new Error('登録したボトルを一覧で確認できませんでした。安易に再送信せず、登録済みか確認してください。');
+      error.resultUnknown = true;
+      throw error;
+    }
+    return { alreadyExists: false, bottleId: row.id, legacyId, brand: name, refreshed };
   }
 
   function assertActiveSession(session) {
@@ -780,6 +994,9 @@
     readHistoryInventory,
     readOrderHistory,
     updateShochuKeepRemaining,
+    previewNextShochuBottle,
+    createNextShochuBottle,
+    confirmNextShochuBottleRegistration,
     saveManualBackup,
     confirmBackupOwner,
     getStatus: () => ({ ...status })
