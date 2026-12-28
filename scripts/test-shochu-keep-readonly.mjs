@@ -131,6 +131,7 @@ const harness = createHarness({ referenceRows, bottleRows });
 await harness.window.HidakaSupabase.initialize();
 const result = await harness.window.HidakaSupabase.readShochuKeepStatus();
 assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+  userId: 'user-1',
   storeId,
   storeName: 'やきとり日高',
   bottles: [
